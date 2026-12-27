@@ -692,16 +692,13 @@ impl StaticRenderer {
         self.tile_stats
     }
 
-    /// Update the retained 512-pixel tiles and the assembled scene. Effects that
-    /// sample across tile edges use the full scene pass.
+    /// Update the retained 512-pixel tiles and the assembled scene.
     pub fn render_cached(&mut self, frame: &CommittedFrame) -> Result<wgpu::Texture, Error> {
         let viewport = frame.viewport;
         self.validate_frame(frame)?;
         let [width, height] = viewport.device.map(u64::from);
         let cache_bytes = width * height * 8;
-        if frame.frame.property_trees.effects.len() != 1
-            || cache_bytes > TEXTURE_BUDGET.saturating_sub(self.resources.texture_bytes())
-        {
+        if cache_bytes > TEXTURE_BUDGET.saturating_sub(self.resources.texture_bytes()) {
             self.tiles = None;
             self.tile_stats = TileStats::default();
             return self.render(frame);
@@ -730,22 +727,30 @@ impl StaticRenderer {
         } else {
             Vec::new()
         };
-        let regions: Vec<_> = cache
+        let tiles: Vec<_> = cache
             .tiles
             .iter()
             .zip(&updates)
             .filter(|(_, update)| **update == Update::Rasterize)
             .map(|(tile, _)| (&tile.target, tile.area))
             .collect();
+        // Each tile draws its own part of a group that spans several. When all
+        // of them change, draw such groups once, straight into the scene.
+        let whole = tiles.len() == updates.len() && frame.frame.property_trees.effects.len() > 1;
+        let regions = if whole {
+            &[(&cache.scene, [0, 0, viewport.device[0], viewport.device[1]])][..]
+        } else {
+            &tiles
+        };
         let mut stats = TileStats {
-            rasterized: regions.len(),
+            rasterized: tiles.len(),
             ..TileStats::default()
         };
         if updates.iter().any(|update| *update != Update::Keep) {
             let mut encoder = self.device.create_command_encoder(&Default::default());
             if !regions.is_empty() {
                 let data = self.prepare(frame)?;
-                self.paint(&mut encoder, frame, &data, &regions, wgpu::Color::WHITE)?;
+                self.paint(&mut encoder, frame, &data, regions, wgpu::Color::WHITE)?;
             }
             // Copies from the old scene complete before any changed tile is
             // composited back into it, including when the scroll shift overlaps.
@@ -771,7 +776,7 @@ impl StaticRenderer {
                 }
             }
             for (tile, update) in cache.tiles.iter().zip(updates) {
-                if update != Update::Keep {
+                if !whole && update != Update::Keep {
                     tiles::copy(&mut encoder, &tile.target, [0, 0], &cache.scene, tile.area);
                 }
             }
