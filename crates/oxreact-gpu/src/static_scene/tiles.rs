@@ -3,8 +3,8 @@
 use std::sync::Arc;
 
 use oxreact_paint::{
-    ClipId, ClipShape, CommittedFrame, Damage, EffectId, EffectSpread, Matrix, Primitive, ScrollId,
-    TransformId, project_bounds, world_transforms,
+    ClipId, ClipShape, CommittedFrame, Damage, Matrix, Primitive, ScrollId, TransformId,
+    project_bounds, world_transforms,
 };
 use oxreact_types::{Rect, Size, render::Viewport};
 
@@ -239,7 +239,7 @@ impl Motion {
 }
 
 /// A hover or fade changes pixels inside the retained chrome item, including
-/// pixels its previous thumb covered, spread by the effects around it.
+/// pixels its previous thumb covered. Effects can spread ink beyond that item.
 fn scrollbar_state_damage(old: &CommittedFrame, next: &CommittedFrame) -> Option<Vec<PixelRect>> {
     let a = &old.frame.property_trees;
     let b = &next.frame.property_trees;
@@ -247,6 +247,7 @@ fn scrollbar_state_damage(old: &CommittedFrame, next: &CommittedFrame) -> Option
         || a.transforms != b.transforms
         || a.clips != b.clips
         || a.effects != b.effects
+        || a.effects.len() != 1
         || a.scrolls.len() != b.scrolls.len()
     {
         return None;
@@ -268,7 +269,7 @@ fn scrollbar_state_damage(old: &CommittedFrame, next: &CommittedFrame) -> Option
     }
     let world = world_transforms(b);
     let mut damage = Vec::new();
-    let spread = EffectSpread::new(&b.effects, next.viewport.scale);
+    let fringe = (1.0 / next.viewport.scale) as f32;
     for item in next.frame.display_list.iter() {
         if let Primitive::Scrollbar { scroll, bar } = &item.primitive
             && slots.iter().any(|(id, a, b)| {
@@ -277,7 +278,6 @@ fn scrollbar_state_damage(old: &CommittedFrame, next: &CommittedFrame) -> Option
             })
         {
             let rect = project_bounds(item.bounds, world[item.properties.transform.0 as usize])?;
-            let fringe = (1.0 / next.viewport.scale) as f32 + spread.damage(item.properties.effect);
             let ink = Rect::new(
                 rect.origin.x - fringe,
                 rect.origin.y - fringe,
@@ -388,34 +388,12 @@ fn scroll_motion(old: &CommittedFrame, next: &CommittedFrame) -> Option<Motion> 
         Some(clips_to_port)
     };
 
-    let spread = EffectSpread::new(&b.effects, scale);
-    // The clips that the groups around an item composite within. `None` when
-    // one of them does not cover the port uniformly.
-    let stationary_groups = |mut effect: EffectId| -> Option<()> {
-        while effect != EffectId(0) {
-            let node = &b.effects[effect.0 as usize];
-            stationary_clip(node.clip)?;
-            effect = node.parent;
-        }
-        Some(())
-    };
-
     for item in next.frame.display_list.iter() {
         let props = item.properties;
-        // Opacity, blending and color filters read one pixel, so they move
-        // with the content. Blurs, shadows and backdrops read others.
-        let backdrop = matches!(item.primitive, Primitive::Backdrop);
-        let chrome = matches!(item.primitive, Primitive::Scrollbar { .. });
-        let reach = if backdrop || chrome {
-            spread.damage(props.effect)
-        } else {
-            spread.filters(props.effect)
-        };
         if moving(props.transform) {
-            if backdrop || reach > 0.0 || !stationary_clip(props.clip)? {
+            if !stationary_clip(props.clip)? {
                 return None;
             }
-            stationary_groups(props.effect)?;
         } else {
             let transform = world[props.transform.0 as usize];
             let bounds = project_bounds(item.bounds, transform)?;
@@ -423,7 +401,7 @@ fn scroll_motion(old: &CommittedFrame, next: &CommittedFrame) -> Option<Motion> 
             if matches!(item.primitive, Primitive::GlyphRun(_) | Primitive::Path(_)) {
                 return None;
             }
-            let fringe = (1.0 / scale) as f32 + reach;
+            let fringe = (1.0 / scale) as f32;
             let ink = Rect::new(
                 bounds.origin.x - fringe,
                 bounds.origin.y - fringe,
@@ -445,15 +423,13 @@ fn scroll_motion(old: &CommittedFrame, next: &CommittedFrame) -> Option<Motion> 
                 let Primitive::RoundedRect { shape, .. } = item.primitive else {
                     return None;
                 };
-                if reach > 0.0
-                    || shape.radii != [Size::default(); 4]
+                if shape.radii != [Size::default(); 4]
                     || !translation_only(transform)
                     || !contains(bounds, port)
                 {
                     return None;
                 }
                 stationary_clip(props.clip)?;
-                stationary_groups(props.effect)?;
             }
         }
     }
