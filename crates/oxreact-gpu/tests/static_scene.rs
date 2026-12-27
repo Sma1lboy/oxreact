@@ -1931,6 +1931,235 @@ fn rectangular_static_scroll_reuses_tiles_above_the_exposed_strip() {
     );
 }
 
+/// Give `id` another background and commit the scene as the next frame.
+fn recolor(scene: &mut Scene, previous: &CommittedFrame, id: FragmentId) -> CommittedFrame {
+    let style = Arc::make_mut(&mut scene.tree.nodes.get_mut(&id).unwrap().style);
+    let [r, g, b] = style.art.background_color.components;
+    style.art.background_color.components = [1.0 - r, b, 1.0 - g];
+    let mut next = scene.commit(ResourceSeq(0));
+    next.id = FrameId(previous.id.0 + 1);
+    next.frame.damage = frame_damage(previous, next.viewport, &next.frame);
+    next
+}
+
+#[test]
+fn effect_groups_repaint_only_the_tiles_a_change_reaches() {
+    let Some(mut gpu) = gpu() else { return };
+    let mut scene = Scene::new([1100, 650], 1.0, solid(color(0.9, 0.9, 0.9)));
+    let group = |edit: fn(&mut PaintValues)| {
+        let mut style = PaintValues::default();
+        edit(&mut style);
+        style
+    };
+    // Crosses both tile axes, so its surface is cut at tile edges.
+    let half = scene
+        .add(
+            ROOT,
+            Rect::new(400.0, 400.0, 300.0, 200.0),
+            group(|style| style.properties.opacity = 0.5),
+        )
+        .id;
+    let in_half = scene
+        .add(
+            half,
+            Rect::new(410.0, 410.0, 40.0, 40.0),
+            solid(color(1.0, 0.0, 0.0)),
+        )
+        .id;
+    scene.add(
+        half,
+        Rect::new(430.0, 430.0, 200.0, 150.0),
+        solid(color(0.0, 0.3, 1.0)),
+    );
+    // Its content ends 20 px left of the tile edge at x = 512, and its blur
+    // reaches 25 px.
+    let blur = scene
+        .add(
+            ROOT,
+            Rect::new(440.0, 100.0, 52.0, 40.0),
+            group(|style| style.properties.filters = Box::new([Filter::Blur(8.0)])),
+        )
+        .id;
+    let in_blur = scene
+        .add(
+            blur,
+            Rect::new(440.0, 100.0, 52.0, 40.0),
+            solid(color(0.0, 0.0, 0.0)),
+        )
+        .id;
+    let plain = scene
+        .add(
+            ROOT,
+            Rect::new(1040.0, 20.0, 30.0, 30.0),
+            solid(color(0.2, 0.6, 0.1)),
+        )
+        .id;
+
+    let mut frame = scene.commit(ResourceSeq(0));
+    assert_tiles_equal(&mut gpu, &frame);
+    assert_eq!(gpu.tile_stats().rasterized, 6);
+    gpu.render_cached(&frame).unwrap();
+    assert_eq!(gpu.tile_stats().reused, 6);
+    for (changed, rasterized) in [(plain, 1), (in_half, 1), (in_blur, 2)] {
+        frame = recolor(&mut scene, &frame, changed);
+        assert_tiles_equal(&mut gpu, &frame);
+        assert_eq!(gpu.tile_stats().rasterized, rasterized, "{changed:?}");
+    }
+
+    // A backdrop blur right of the edge samples what changes left of it.
+    scene.add(
+        ROOT,
+        Rect::new(520.0, 20.0, 60.0, 60.0),
+        group(|style| style.properties.backdrop_filters = Box::new([Filter::Blur(8.0)])),
+    );
+    let sampled = scene
+        .add(
+            half,
+            Rect::new(480.0, 20.0, 20.0, 60.0),
+            solid(color(1.0, 0.0, 0.0)),
+        )
+        .id;
+    let frame = scene.commit(ResourceSeq(0));
+    assert_tiles_equal(&mut gpu, &frame);
+    let frame = recolor(&mut scene, &frame, sampled);
+    assert_tiles_equal(&mut gpu, &frame);
+    assert_eq!(gpu.tile_stats().rasterized, 2);
+}
+
+#[test]
+fn scrolled_opacity_groups_move_with_their_tiles_and_blurs_do_not() {
+    let Some(mut gpu) = gpu() else { return };
+    for (filters, shifted) in [(None, 3), (Some(Filter::Blur(3.0)), 0)] {
+        let mut scene = Scene::new([1100, 650], 1.0, solid(color(0.9, 0.9, 0.9)));
+        let root = scene.tree.nodes.get_mut(&ROOT).unwrap();
+        root.scroll = Some(ScrollFrame {
+            owner: root.owner,
+            offset: Point::default(),
+            generation: 0,
+            scrollport: root.border_box,
+            content: Rect::new(0.0, 0.0, 1100.0, 800.0),
+            gutter: Default::default(),
+            scroll_x: false,
+            scroll_y: true,
+            clip_x: true,
+            clip_y: true,
+        });
+        let mut style = PaintValues::default();
+        style.properties.opacity = 0.5;
+        style.properties.filters = filters.into_iter().collect();
+        for y in [10.0, 500.0, 643.0] {
+            let group = scene
+                .add(ROOT, Rect::new(47.0, y, 1000.0, 40.0), style.clone())
+                .id;
+            scene.add(
+                group,
+                Rect::new(47.0, y, 1000.0, 40.0),
+                solid(color(0.8, 0.1, 0.3)),
+            );
+            scene.add(
+                group,
+                Rect::new(500.0, y + 5.0, 50.0, 20.0),
+                solid(color(0.1, 0.1, 0.3)),
+            );
+        }
+        let mut frame = scene.commit(ResourceSeq(0));
+        gpu.render_cached(&frame).unwrap();
+        frame.frame.property_trees.scrolls[1].initial_offset.y = 40.0;
+        frame.frame.property_trees.scrolls[1].generation = 1;
+        assert_tiles_equal(&mut gpu, &frame);
+        assert_eq!(gpu.tile_stats().shifted, shifted);
+    }
+}
+
+/// Random nested groups with every kind of effect, some past the viewport.
+fn random_effects(seed: u32, scale: f64) -> (Scene, Vec<FragmentId>) {
+    let mut state = seed.wrapping_mul(2_654_435_769) | 1;
+    let mut random = move |below: u32| {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        state % below
+    };
+    let mut scene = Scene::new([1100, 650], scale, solid(color(0.9, 0.9, 0.8)));
+    let mut parents = vec![ROOT];
+    let mut boxes = Vec::new();
+    for _ in 0..24 {
+        let parent = parents[random(parents.len() as u32) as usize];
+        let rect = Rect::new(
+            random(1000) as f32 - 60.0,
+            random(640) as f32 - 60.0,
+            20.0 + random(300) as f32,
+            20.0 + random(200) as f32,
+        );
+        let mut shade = || random(256) as f32 / 255.0;
+        let ink = PaintColor {
+            components: [shade(), shade(), shade()],
+            alpha: 0.3 + 0.7 * shade(),
+            ..PaintColor::BLACK
+        };
+        let mut style = solid(ink);
+        style.box_paint.radii = [position(0.1, 0.1); 4];
+        let shadow = Shadow {
+            offset: point(random(30) as f32 - 15.0, random(30) as f32 - 15.0),
+            blur: random(6) as f32,
+            spread: 0.0,
+            color: color(0.4, 0.0, 0.2),
+            inset: false,
+        };
+        let filter = [
+            Filter::Blur(1.0 + random(9) as f32),
+            Filter::DropShadow(shadow),
+            Filter::Invert(0.8),
+            Filter::Saturate(0.4),
+        ][random(4) as usize];
+        let properties = &mut style.properties;
+        match random(7) {
+            0 | 1 => properties.opacity = 0.2 + random(7) as f32 / 10.0,
+            2 => properties.filters = Box::new([filter]),
+            3 => properties.filters = Box::new([filter, Filter::Blur(2.0), filter]),
+            4 => properties.backdrop_filters = Box::new([filter]),
+            5 => {
+                properties.blend =
+                    [BlendMode::Multiply, BlendMode::Difference, BlendMode::Hue][random(3) as usize]
+            }
+            _ => {}
+        }
+        if random(4) == 0 {
+            style.properties.clip = Some(Clip {
+                reference_box: GeometryBox::Border,
+                shape: ClipShape::Inset {
+                    edges: Edges {
+                        left: length(6.0),
+                        ..Default::default()
+                    },
+                    radii: [position(0.2, 0.2); 4],
+                },
+            });
+        }
+        let id = scene.add(parent, rect, style).id;
+        boxes.push(id);
+        parents.push(id);
+    }
+    (scene, boxes)
+}
+
+#[test]
+fn random_effect_groups_match_full_rendering_after_each_change() {
+    let Some(mut gpu) = gpu() else { return };
+    let mut reused = 0;
+    for seed in 1..=24 {
+        let (mut scene, boxes) = random_effects(seed, [1.0, 1.5, 2.0][seed as usize % 3]);
+        let mut frame = scene.commit(ResourceSeq(0));
+        gpu.render_cached(&frame).unwrap();
+        for &changed in boxes.iter().step_by(5) {
+            frame = recolor(&mut scene, &frame, changed);
+            assert_tiles_equal(&mut gpu, &frame);
+            reused += gpu.tile_stats().reused;
+        }
+    }
+    assert!(reused > 0, "every change repainted the whole scene");
+}
+
 #[test]
 fn filter_composition_applies_the_effect_clip_after_blur() {
     let Some(mut gpu) = gpu() else { return };
@@ -2264,7 +2493,6 @@ fn a_frame_is_submitted_only_after_the_previous_frame_finishes_on_the_gpu() {
     );
     let effects = scene.commit(ResourceSeq(0));
     let tiled = Scene::new([64, 48], 1.0, solid(color(1.0, 0.0, 0.0))).commit(ResourceSeq(0));
-    // Isolated effects take the full scene pass; a plain scene takes the tiles.
     for frame in [&effects, &tiled] {
         gpu.render_cached(frame).unwrap();
         let finished = Arc::new(AtomicBool::new(false));
