@@ -154,6 +154,12 @@ impl Params {
     }
 }
 
+/// One effect draw, ready to record into a pass.
+pub(super) struct EffectDraw {
+    bindings: wgpu::BindGroup,
+    scissor: Option<PixelRect>,
+}
+
 #[derive(Debug)]
 pub(super) struct Effects {
     bindings: wgpu::BindGroupLayout,
@@ -255,22 +261,43 @@ impl Effects {
         encoder: &mut wgpu::CommandEncoder,
         target: &Surface,
         inputs: [&Surface; 3],
-        mut params: Params,
+        params: Params,
         over: bool,
         area: PixelRect,
     ) {
+        let draw = self.prepare(device, target, inputs, params, area);
+        self.record(
+            &mut target.target.pass(encoder, wgpu::LoadOp::Load),
+            &draw,
+            over,
+        );
+    }
+
+    /// A draw into `area` of the frame, for a pass over `target`.
+    pub fn prepare(
+        &self,
+        device: &wgpu::Device,
+        target: &Surface,
+        inputs: [&Surface; 3],
+        mut params: Params,
+        area: PixelRect,
+    ) -> EffectDraw {
         let [source, backdrop, mask] = inputs;
         params.origins = [target, source, backdrop, mask].map(Surface::origin);
         let [x, y, w, h] = area;
-        self.draw_in(
-            device,
-            encoder,
-            &target.target,
-            inputs.map(|input| &input.target.view),
-            params,
-            over,
-            Some([x - target.area[0], y - target.area[1], w, h]),
-        );
+        EffectDraw {
+            bindings: self.bind(device, inputs.map(|input| &input.target.view), params),
+            scissor: Some([x - target.area[0], y - target.area[1], w, h]),
+        }
+    }
+
+    pub fn record(&self, pass: &mut wgpu::RenderPass<'_>, draw: &EffectDraw, over: bool) {
+        if let Some([x, y, width, height]) = draw.scissor {
+            pass.set_scissor_rect(x, y, width, height);
+        }
+        pass.set_pipeline(if over { &self.over } else { &self.replace });
+        pass.set_bind_group(0, &draw.bindings, &[]);
+        pass.draw(0..3, 0..1);
     }
 
     /// Like `draw`, limited to `area` of the target when one is given.
@@ -285,12 +312,30 @@ impl Effects {
         over: bool,
         area: Option<PixelRect>,
     ) {
+        let draw = EffectDraw {
+            bindings: self.bind(device, inputs, params),
+            scissor: area,
+        };
+        let load = if over {
+            wgpu::LoadOp::Load
+        } else {
+            wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)
+        };
+        self.record(&mut target.pass(encoder, load), &draw, over);
+    }
+
+    fn bind(
+        &self,
+        device: &wgpu::Device,
+        inputs: [&wgpu::TextureView; 3],
+        params: Params,
+    ) -> wgpu::BindGroup {
         let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("oxreact effect parameters"),
             contents: bytemuck::bytes_of(&params),
             usage: wgpu::BufferUsages::UNIFORM,
         });
-        let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("oxreact effect inputs"),
             layout: &self.bindings,
             entries: &[
@@ -311,21 +356,7 @@ impl Effects {
                     resource: uniform.as_entire_binding(),
                 },
             ],
-        });
-        let mut pass = target.pass(
-            encoder,
-            if over || area.is_some() {
-                wgpu::LoadOp::Load
-            } else {
-                wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)
-            },
-        );
-        if let Some([x, y, width, height]) = area {
-            pass.set_scissor_rect(x, y, width, height);
-        }
-        pass.set_pipeline(if over { &self.over } else { &self.replace });
-        pass.set_bind_group(0, &bind, &[]);
-        pass.draw(0..3, 0..1);
+        })
     }
 
     pub fn canvas_text_coverage(

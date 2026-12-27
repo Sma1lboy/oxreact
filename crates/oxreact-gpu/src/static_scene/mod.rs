@@ -30,7 +30,7 @@ use oxreact_types::{
 use wgpu::util::DeviceExt;
 
 use self::{
-    effects::{Effects, Filters, Params, Surface, Surfaces},
+    effects::{EffectDraw, Effects, Filters, Params, Surface, Surfaces},
     instances::{Batch, Extent, Masks, Prepared, RasterTransform},
     paths::Paths,
     resources::Resources,
@@ -1190,6 +1190,17 @@ fn touches(ink: Option<PixelRect>, area: PixelRect) -> bool {
     ink.is_some_and(|ink| intersection(ink, area).is_some())
 }
 
+/// A draw into a group's surface that waits for the next pass.
+enum Held<'b> {
+    Run(&'b [Batch]),
+    /// An isolated child, with the surfaces the draw reads.
+    Group {
+        draw: EffectDraw,
+        over: bool,
+        surfaces: Vec<Surface>,
+    },
+}
+
 struct Passes<'a> {
     device: &'a wgpu::Device,
     encoder: &'a mut wgpu::CommandEncoder,
@@ -1236,9 +1247,10 @@ impl Passes<'_> {
         clear: wgpu::LoadOp<wgpu::Color>,
     ) {
         let mut load = clear;
-        // Runs of the group's own batches, held back so that a child that
-        // paints nothing here does not split the pass.
-        let mut runs: Vec<&[Batch]> = Vec::new();
+        // Draws held back so that one pass takes them all. The surface of a
+        // child does not depend on `target`, so its passes go first. Only a
+        // child that reads what is below it needs the target up to date.
+        let mut held: Vec<Held> = Vec::new();
         while let Some(first) = batches.first() {
             let child = self.child_of(group, first.effect);
             let count = batches
@@ -1248,37 +1260,59 @@ impl Passes<'_> {
             let (run, rest) = batches.split_at(count);
             batches = rest;
             match child {
-                None => runs.push(run),
-                Some(child) if touches(self.extents[child.0 as usize].all(), target.area) => {
-                    self.flush(target, &mut runs, &mut load);
-                    self.isolated(child, target, run);
+                None => held.push(Held::Run(run)),
+                Some(child) => {
+                    let extent = self.extents[child.0 as usize];
+                    if let Some(area) = extent.backdrop
+                        && let Some(area) = intersection(area, target.area)
+                    {
+                        self.flush(target, &mut held, &mut load);
+                        self.backdrop(child, target, area);
+                    }
+                    if let Some(area) = extent.content
+                        && let Some(area) = intersection(area, target.area)
+                    {
+                        if self.nodes[child.0 as usize].blend != BlendMode::Normal {
+                            self.flush(target, &mut held, &mut load);
+                        }
+                        held.push(self.isolated(child, target, area, run));
+                    }
                 }
-                Some(_) => {}
             }
         }
-        self.flush(target, &mut runs, &mut load);
+        self.flush(target, &mut held, &mut load);
     }
 
-    /// Draw the held runs. The first flush of a target also clears it.
+    /// Record the held draws. The first flush of a target also clears it.
     fn flush(
         &mut self,
         target: &Surface,
-        runs: &mut Vec<&[Batch]>,
+        held: &mut Vec<Held>,
         load: &mut wgpu::LoadOp<wgpu::Color>,
     ) {
-        let visible = runs
-            .iter()
-            .any(|run| run.iter().any(|batch| touches(batch.ink, target.area)));
+        let visible = held.iter().any(|draw| match draw {
+            Held::Run(run) => run.iter().any(|batch| touches(batch.ink, target.area)),
+            Held::Group { .. } => true,
+        });
         if visible || matches!(load, wgpu::LoadOp::Clear(_)) {
             let mut pass = target.target.pass(self.encoder, *load);
-            if visible {
-                let batches = runs.iter().copied().flatten();
-                self.raster
-                    .draw(self.device, &mut pass, batches, target.area);
+            for draw in held.iter() {
+                match draw {
+                    Held::Run(run) => {
+                        self.raster.draw(self.device, &mut pass, *run, target.area);
+                    }
+                    Held::Group { draw, over, .. } => self.effects.record(&mut pass, draw, *over),
+                }
             }
             *load = wgpu::LoadOp::Load;
         }
-        runs.clear();
+        for draw in held.drain(..) {
+            if let Held::Group { surfaces, .. } = draw {
+                for surface in surfaces {
+                    self.surfaces.put(surface);
+                }
+            }
+        }
     }
 
     /// The child group of `parent` that holds `node`, or `None` when `node`
@@ -1345,25 +1379,6 @@ impl Passes<'_> {
         .apply(source, filters, area)
     }
 
-    fn compose(
-        &mut self,
-        target: &Surface,
-        inputs: [&Surface; 3],
-        params: Params,
-        over: bool,
-        area: PixelRect,
-    ) {
-        self.effects.compose(
-            self.device,
-            self.encoder,
-            target,
-            inputs,
-            params,
-            over,
-            area,
-        );
-    }
-
     /// Rasterize mask instance `index` over `area`.
     fn mask(&mut self, index: u32, area: PixelRect) -> Surface {
         let mask = self.surfaces.take(self.device, area, self.size);
@@ -1382,65 +1397,84 @@ impl Passes<'_> {
         mask
     }
 
-    /// Draw group `id` on its own surface and composite it into `parent`.
-    /// Every surface covers only the pixels its next reader samples.
-    fn isolated(&mut self, id: EffectId, parent: &Surface, batches: &[Batch]) {
+    /// Replace `area` of `parent` with the backdrop of group `id`: what is
+    /// there already, filtered inside the group's box.
+    fn backdrop(&mut self, id: EffectId, parent: &Surface, area: PixelRect) {
         let nodes = self.nodes;
         let effect = &nodes[id.0 as usize];
-        let masks = self.masks[id.0 as usize];
-        let extent = self.extents[id.0 as usize];
-        let inside = |area: Option<PixelRect>| intersection(area?, parent.area);
-        if let (Some(index), Some(area)) = (masks.backdrop, inside(extent.backdrop)) {
-            let read = self.source_area(&effect.backdrop, area);
-            let original = self.surfaces.take(self.device, read, self.size);
-            original.copy_from(self.encoder, parent);
-            let filtered = self.filter(&original, &effect.backdrop, area, true);
-            let mask = self.mask(index, area);
-            self.compose(
-                parent,
-                [filtered.as_ref().unwrap_or(&original), &original, &mask],
-                Params::backdrop(effect.opacity),
-                false,
-                area,
-            );
-            for surface in filtered.into_iter().chain([original, mask]) {
-                self.surfaces.put(surface);
-            }
-        }
-        let Some(area) = inside(extent.content) else {
+        let Some(index) = self.masks[id.0 as usize].backdrop else {
             return;
         };
+        let read = self.source_area(&effect.backdrop, area);
+        let original = self.surfaces.take(self.device, read, self.size);
+        original.copy_from(self.encoder, parent);
+        let filtered = self.filter(&original, &effect.backdrop, area, true);
+        let mask = self.mask(index, area);
+        self.effects.compose(
+            self.device,
+            self.encoder,
+            parent,
+            [filtered.as_ref().unwrap_or(&original), &original, &mask],
+            Params::backdrop(effect.opacity),
+            false,
+            area,
+        );
+        for surface in filtered.into_iter().chain([original, mask]) {
+            self.surfaces.put(surface);
+        }
+    }
+
+    /// Draw group `id` on its own surface, and return the draw that puts
+    /// `area` of it on `parent`. Every surface covers only the pixels its
+    /// next reader samples. A blend reads `parent` as it is now.
+    fn isolated<'b>(
+        &mut self,
+        id: EffectId,
+        parent: &Surface,
+        area: PixelRect,
+        batches: &'b [Batch],
+    ) -> Held<'b> {
+        let nodes = self.nodes;
+        let effect = &nodes[id.0 as usize];
         let read = self.source_area(&effect.filters, area);
         let read = self.sampled_area(id, read, batches);
         let group = self.surfaces.take(self.device, read, self.size);
         let clear = wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT);
         self.group(id, &group, batches, clear);
         let filtered = self.filter(&group, &effect.filters, area, false);
-        let mask = masks.composite.map(|index| self.mask(index, area));
+        let mask = self.masks[id.0 as usize]
+            .composite
+            .map(|index| self.mask(index, area));
+        let over = effect.blend == BlendMode::Normal;
+        let below = (!over).then(|| {
+            let below = self.surfaces.take(self.device, area, self.size);
+            below.copy_from(self.encoder, parent);
+            below
+        });
         let source = filtered.as_ref().unwrap_or(&group);
-        let mask_view = mask.as_ref().unwrap_or(source);
-        if effect.blend == BlendMode::Normal {
-            self.compose(
-                parent,
-                [source, source, mask_view],
-                Params::opacity(effect.opacity).with_mask(mask.is_some()),
-                true,
-                area,
-            );
+        let params = if over {
+            Params::opacity(effect.opacity)
         } else {
-            let backdrop = self.surfaces.take(self.device, area, self.size);
-            backdrop.copy_from(self.encoder, parent);
-            self.compose(
-                parent,
-                [source, &backdrop, mask_view],
-                Params::blend(effect.blend, effect.opacity).with_mask(mask.is_some()),
-                false,
-                area,
-            );
-            self.surfaces.put(backdrop);
-        }
-        for surface in filtered.into_iter().chain(mask).chain([group]) {
-            self.surfaces.put(surface);
+            Params::blend(effect.blend, effect.opacity)
+        };
+        let draw = self.effects.prepare(
+            self.device,
+            parent,
+            [
+                source,
+                below.as_ref().unwrap_or(source),
+                mask.as_ref().unwrap_or(source),
+            ],
+            params.with_mask(mask.is_some()),
+            area,
+        );
+        Held::Group {
+            draw,
+            over,
+            surfaces: [Some(group), filtered, mask, below]
+                .into_iter()
+                .flatten()
+                .collect(),
         }
     }
 }
