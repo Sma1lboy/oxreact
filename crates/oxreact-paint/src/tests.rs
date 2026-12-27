@@ -1352,3 +1352,73 @@ fn the_layout_overlay_highlights_a_shadow_child_not_its_host() {
         "the overlay is the 60x50 shadow child, not the 180x120 host: {items:#?}"
     );
 }
+
+#[test]
+fn damage_in_an_effect_group_grows_by_its_filters_and_later_backdrops() {
+    use crate::{CommittedFrame, Damage, Filter, frame_damage};
+    use oxreact_types::render::{FrameId, Viewport};
+
+    let viewport = Viewport {
+        css: Size {
+            width: 200.0,
+            height: 100.0,
+        },
+        device: [200, 100],
+        scale: 1.0,
+        epoch: 1,
+    };
+    let damage = |filters: Vec<Filter>, backdrop: Vec<Filter>| {
+        let frame = |color| {
+            let group = PaintValues {
+                opacity: 0.5,
+                filters: filters.clone().into(),
+                ..Default::default()
+            };
+            let glass = PaintValues {
+                backdrop: backdrop.clone().into(),
+                ..Default::default()
+            };
+            let mut changed = ink();
+            changed.background = color;
+            let mut changed = fragment(3, Some(2), &[], changed);
+            changed.border_box = Rect::new(80.0, 40.0, 20.0, 20.0);
+            build_resolved_frame(
+                &tree([
+                    fragment(1, None, &[2, 4], PaintValues::default()),
+                    fragment(2, Some(1), &[3], group),
+                    changed,
+                    fragment(4, Some(1), &[], glass),
+                ]),
+                &Mirror::default(),
+                ResourceSeq(0),
+            )
+            .unwrap()
+        };
+        let previous = CommittedFrame {
+            id: FrameId(1),
+            viewport,
+            frame: frame(crate::PaintColor::srgb([0.0, 0.0, 0.0, 1.0])),
+            drag_overlay: None,
+            debug: None,
+            publication: None,
+        };
+        let Damage::Rects { rects, .. } = frame_damage(
+            &previous,
+            viewport,
+            &frame(crate::PaintColor::srgb([1.0, 0.0, 0.0, 1.0])),
+        ) else {
+            panic!("an effect group damaged the whole frame");
+        };
+        // The old and the new item.
+        assert_eq!(rects.len(), 2);
+        rects[0]
+    };
+    let grown = |by: f32| Rect::new(79.0 - by, 39.0 - by, 22.0 + 2.0 * by, 22.0 + 2.0 * by);
+    assert_eq!(damage(vec![], vec![]), grown(0.0));
+    assert_eq!(damage(vec![Filter::Invert(1.0)], vec![]), grown(0.0));
+    assert_eq!(damage(vec![Filter::Blur(2.0)], vec![]), grown(8.0));
+    assert_eq!(
+        damage(vec![Filter::Blur(2.0)], vec![Filter::Blur(4.0)]),
+        grown(22.0)
+    );
+}
