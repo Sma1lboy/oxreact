@@ -748,14 +748,10 @@ impl StaticRenderer {
         };
         if updates.iter().any(|update| *update != Update::Keep) {
             let mut encoder = self.device.create_command_encoder(&Default::default());
-            cache.extents = if regions.is_empty() {
-                // Shifted groups are no longer where they were.
-                Vec::new()
-            } else {
+            if !regions.is_empty() {
                 let data = self.prepare(frame)?;
                 self.paint(&mut encoder, frame, &data, regions, wgpu::Color::WHITE)?;
-                data.extents
-            };
+            }
             // Copies from the old scene complete before any changed tile is
             // composited back into it, including when the scroll shift overlaps.
             for (tile, update) in cache.tiles.iter().zip(&updates) {
