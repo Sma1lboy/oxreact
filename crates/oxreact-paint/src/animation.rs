@@ -72,6 +72,20 @@ pub(crate) fn affects_effect(track: &CompositorAnimation) -> bool {
 }
 
 impl PropertyTrees {
+    /// Whether a sampled animation has moved ink away from where the commit
+    /// painted it. The commit's damage rects then miss what they describe.
+    pub fn displaced(&self) -> bool {
+        self.animations.iter().any(|target| {
+            target
+                .transform
+                .is_some_and(|(id, base)| self.transforms[id.0 as usize].local != base)
+                || target
+                    .effect
+                    .as_ref()
+                    .is_some_and(|(id, _, base)| self.effects[id.0 as usize].filters != *base)
+        })
+    }
+
     /// Resolve the retained property trees at the render tick. Each target's base
     /// values are the values in the commit, so delay, removal and fill do not
     /// accumulate changes from an earlier sample.

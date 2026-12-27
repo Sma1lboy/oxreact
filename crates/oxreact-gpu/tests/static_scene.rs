@@ -1,14 +1,18 @@
 // SPDX-License-Identifier: MIT
 
-use std::sync::Arc;
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use oxreact_gpu::{Error, StaticRenderer, TileStats, Trim};
 use oxreact_paint::{CommittedFrame, Damage, build_frame, frame_damage};
 use oxreact_types::{
     NodeId, Point, Rect, Size,
     fragment::{
-        ArtValues, AtomId, BackgroundClip, BackgroundImage, BackgroundLayer, BlendMode, BorderSide,
-        BorderStyle, Clip, ClipShape, DisplayKind, Edges, FillRule, Filter, Fragment,
+        AnimatedValue, AnimationDirection, AnimationFill, AnimationKeyframe, ArtValues, AtomId,
+        BackgroundClip, BackgroundImage, BackgroundLayer, BlendMode, BorderSide, BorderStyle, Clip,
+        ClipShape, CompositorAnimation, DisplayKind, Easing, Edges, FillRule, Filter, Fragment,
         FragmentContent, FragmentId, FragmentKind, FragmentTree, GeometryBox, Gradient,
         GradientGeometry, GradientStop, HueInterpolation, ImageRendering, ImageSize,
         LengthPercentage, MirrorRead, Name, NodeKind, NodeRead, Overflow, PaintColor, PaintValues,
@@ -2024,6 +2028,107 @@ fn effect_groups_repaint_only_the_tiles_a_change_reaches() {
     let frame = recolor(&mut scene, &frame, sampled);
     assert_tiles_equal(&mut gpu, &frame);
     assert_eq!(gpu.tile_stats().rasterized, 2);
+}
+
+fn animate(style: &mut PaintValues, values: [AnimatedValue; 2], start: Instant) {
+    let key = |(offset, value)| AnimationKeyframe {
+        offset,
+        value,
+        easing: Easing::Linear,
+    };
+    style.properties.animations = Box::new([CompositorAnimation {
+        id: 1,
+        start,
+        delay_seconds: 0.0,
+        duration: Duration::from_secs(1),
+        iterations: 1.0,
+        direction: AnimationDirection::Normal,
+        fill: AnimationFill::Both,
+        keyframes: [0.0, 1.0].into_iter().zip(values).map(key).collect(),
+    }]);
+}
+
+#[test]
+fn an_opacity_animation_repaints_only_the_tiles_its_group_covers() {
+    let Some(mut gpu) = gpu() else { return };
+    let start = Instant::now();
+    let mut scene = Scene::new([1100, 650], 1.0, solid(color(0.9, 0.9, 0.9)));
+    let mut dot = solid(color(0.0, 0.2, 0.8));
+    animate(
+        &mut dot,
+        [AnimatedValue::Opacity(0.2), AnimatedValue::Opacity(1.0)],
+        start,
+    );
+    scene.add(ROOT, Rect::new(500.0, 300.0, 30.0, 3.0), dot);
+    let other = scene
+        .add(
+            ROOT,
+            Rect::new(1040.0, 600.0, 30.0, 30.0),
+            solid(color(0.2, 0.6, 0.1)),
+        )
+        .id;
+    let at = |frame: &CommittedFrame, seconds: f64| {
+        let mut frame = frame.clone();
+        frame
+            .frame
+            .property_trees
+            .sample_animations(start + Duration::from_secs_f64(seconds));
+        frame
+    };
+    let committed = scene.commit(ResourceSeq(0));
+    gpu.render_cached(&at(&committed, 0.1)).unwrap();
+    for seconds in [0.2, 0.7] {
+        assert_tiles_equal(&mut gpu, &at(&committed, seconds));
+        assert_eq!(gpu.tile_stats().rasterized, 2);
+    }
+    // A commit arrives while the animation runs.
+    let next = recolor(&mut scene, &committed, other);
+    assert_tiles_equal(&mut gpu, &at(&next, 0.8));
+    assert_eq!(gpu.tile_stats().rasterized, 3);
+}
+
+#[test]
+fn a_change_under_an_animated_transform_or_blur_repaints_where_it_is_drawn() {
+    let Some(mut gpu) = gpu() else { return };
+    let start = Instant::now();
+    let shift = |x: f32| {
+        AnimatedValue::Transform(Box::new([Transform::Matrix([
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [x, 0.0, 0.0, 1.0],
+        ])]))
+    };
+    let blur = |sigma: f32| AnimatedValue::Filter(Box::new([Filter::Blur(sigma)]));
+    for values in [[shift(0.0), shift(600.0)], [blur(0.0), blur(30.0)]] {
+        let mut scene = Scene::new([1100, 650], 1.0, solid(color(0.9, 0.9, 0.9)));
+        let mut style = PaintValues::default();
+        animate(&mut style, values, start);
+        let group = scene
+            .add(ROOT, Rect::new(440.0, 20.0, 50.0, 50.0), style)
+            .id;
+        let changed = scene
+            .add(
+                group,
+                Rect::new(440.0, 20.0, 50.0, 50.0),
+                solid(color(1.0, 0.0, 0.0)),
+            )
+            .id;
+        // The animation has ended and holds its last value.
+        let end = |mut frame: CommittedFrame| {
+            let sample = frame
+                .frame
+                .property_trees
+                .sample_animations(start + Duration::from_secs(5));
+            assert!(!sample.running);
+            frame
+        };
+        let committed = scene.commit(ResourceSeq(0));
+        gpu.render_cached(&end(committed.clone())).unwrap();
+        let next = recolor(&mut scene, &committed, changed);
+        assert!(matches!(next.frame.damage, Damage::Rects { .. }));
+        assert_tiles_equal(&mut gpu, &end(next));
+    }
 }
 
 #[test]
