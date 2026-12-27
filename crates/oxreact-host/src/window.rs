@@ -2242,6 +2242,7 @@ fn run_render(
                 if !debugger_paused
                     && let Some(viewport) = viewport
                     && pending.is_none()
+                    && !clock.superseded(at)
                 {
                     let tick = clock.tick(at, viewport);
                     pending = Some(tick);
@@ -2362,6 +2363,7 @@ fn run_render(
             continue;
         }
         let start = Instant::now();
+        clock.latched(start);
         let mut trace = timeline.latch(tick);
         #[cfg(windows)]
         if let Some(sample) = &mut trace {
