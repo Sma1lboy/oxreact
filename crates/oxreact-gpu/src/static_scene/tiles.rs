@@ -3,12 +3,12 @@
 use std::sync::Arc;
 
 use oxreact_paint::{
-    ClipId, ClipShape, CommittedFrame, Damage, EffectId, EffectSpread, Matrix, Primitive, ScrollId,
-    TransformId, project_bounds, world_transforms,
+    ClipId, ClipShape, CommittedFrame, Damage, EffectId, EffectSpread, Filter, Matrix, Primitive,
+    ScrollId, TransformId, project_bounds, world_transforms,
 };
 use oxreact_types::{Rect, Size, render::Viewport};
 
-use super::Target;
+use super::{Target, instances::Extent};
 
 pub(super) const TILE_SIZE: u32 = 512;
 pub(super) const TEXTURE_BUDGET: u64 = 256 * 1024 * 1024;
@@ -25,6 +25,8 @@ pub(super) struct TileCache {
     pub scene: Target,
     pub tiles: Vec<Tile>,
     pub previous: Option<CommittedFrame>,
+    /// Where the effect groups of `previous` paint. Empty when not known.
+    pub extents: Vec<Extent>,
     pub viewport: Viewport,
 }
 
@@ -63,6 +65,7 @@ impl TileCache {
             scene: Target::scene(device, viewport.device, supports_view_formats),
             tiles,
             previous: None,
+            extents: Vec::new(),
             viewport,
         }
     }
@@ -76,24 +79,38 @@ impl TileCache {
         if a.resource_updates != b.resource_updates {
             return vec![Update::Rasterize; self.tiles.len()];
         }
-        if a.property_trees == b.property_trees && same_items(old, frame) {
-            return vec![Update::Keep; self.tiles.len()];
+        let hit = |damage: &[PixelRect]| {
+            let update = |tile: &Tile| {
+                if damage
+                    .iter()
+                    .any(|area| intersection(tile.area, *area).is_some())
+                {
+                    Update::Rasterize
+                } else {
+                    Update::Keep
+                }
+            };
+            self.tiles.iter().map(update).collect()
+        };
+        if let Some(mut damage) = effect_damage(old, frame, &self.extents) {
+            if same_items(old, frame) {
+                return hit(&damage);
+            }
+            if let Damage::Rects { base, rects } = &b.damage
+                && *base == old.id
+                && !a.property_trees.displaced()
+                && !b.property_trees.displaced()
+            {
+                damage.extend(
+                    rects
+                        .iter()
+                        .filter_map(|rect| pixel_bounds(*rect, frame.viewport, false)),
+                );
+                return hit(&damage);
+            }
         }
         if let Some(damage) = scrollbar_state_damage(old, frame) {
-            return self
-                .tiles
-                .iter()
-                .map(|tile| {
-                    if damage
-                        .iter()
-                        .any(|area| intersection(tile.area, *area).is_some())
-                    {
-                        Update::Rasterize
-                    } else {
-                        Update::Keep
-                    }
-                })
-                .collect();
+            return hit(&damage);
         }
         if let Some(motion) = scroll_motion(old, frame) {
             return self
@@ -102,33 +119,56 @@ impl TileCache {
                 .map(|tile| motion.update(tile.area))
                 .collect();
         }
-        if let Damage::Rects { base, rects } = &b.damage
-            && *base == old.id
-            && a.property_trees == b.property_trees
-        {
-            let mut damage = Vec::with_capacity(rects.len());
-            for &rect in rects {
-                if let Some(pixels) = pixel_bounds(rect, frame.viewport, false) {
-                    damage.push(pixels);
-                }
-            }
-            return self
-                .tiles
-                .iter()
-                .map(|tile| {
-                    if damage
-                        .iter()
-                        .any(|rect| intersection(tile.area, *rect).is_some())
-                    {
-                        Update::Rasterize
-                    } else {
-                        Update::Keep
-                    }
-                })
-                .collect();
-        }
         vec![Update::Rasterize; self.tiles.len()]
     }
+}
+
+/// The pixels that differ between two frames because of their property trees,
+/// when those differ only in the opacity and color filters of effect groups.
+/// Such a group changes in place, inside the `extents` it had.
+fn effect_damage(
+    old: &CommittedFrame,
+    next: &CommittedFrame,
+    extents: &[Extent],
+) -> Option<Vec<PixelRect>> {
+    let a = &old.frame.property_trees;
+    let b = &next.frame.property_trees;
+    if a == b {
+        return Some(Vec::new());
+    }
+    if a.transforms != b.transforms
+        || a.clips != b.clips
+        || a.scrolls != b.scrolls
+        || a.effects.len() != b.effects.len()
+        || extents.len() != b.effects.len()
+    {
+        return None;
+    }
+    let scale = next.viewport.scale;
+    let spread = EffectSpread::new(&b.effects, scale);
+    let mut damage = Vec::new();
+    for ((before, after), extent) in a.effects.iter().zip(&*b.effects).zip(extents) {
+        if before == after {
+            continue;
+        }
+        let mut same = after.clone();
+        same.opacity = before.opacity;
+        same.filters = before.filters.clone();
+        if same != *before
+            || Filter::total_reach(&before.filters, scale)
+                != Filter::total_reach(&after.filters, scale)
+        {
+            return None;
+        }
+        // The groups around it and later backdrops carry the change on.
+        let reach = (f64::from(spread.damage(after.parent)) * scale).ceil() as u32;
+        damage.extend(
+            extent
+                .all()
+                .map(|area| outset(area, reach, next.viewport.device)),
+        );
+    }
+    Some(damage)
 }
 
 pub(super) fn intersection(a: PixelRect, b: PixelRect) -> Option<PixelRect> {
