@@ -278,6 +278,9 @@ impl Document {
         }
         self.snapshot_changes(&slots);
         self.relocated.extend(relocated);
+        // mark_dirty stages every ancestor of a changed node, so stamping the
+        // staged nodes also stamps each subtree that holds a change.
+        self.batches += 1;
         for (slot, entry) in slots {
             let entry = match entry {
                 Slot::Live(dom) => {
@@ -301,13 +304,16 @@ impl Document {
                             self.selector_pending.insert(node.id);
                         }
                         node.dom = dom;
+                        node.revision = self.batches;
                         continue;
                     }
                     if dom.element().is_some() {
                         self.selector_dirty.insert(dom.id);
                         self.selector_pending.insert(dom.id);
                     }
-                    Slot::Live(Node::new(dom))
+                    let mut node = Node::new(dom);
+                    node.revision = self.batches;
+                    Slot::Live(node)
                 }
                 Slot::Vacant(generation) => Slot::Vacant(generation),
                 Slot::Retired => Slot::Retired,

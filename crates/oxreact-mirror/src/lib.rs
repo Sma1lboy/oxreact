@@ -53,6 +53,8 @@ pub struct Document {
     restyled_elements: usize,
     /// Whether the last applied batch changed what the document renders.
     batch_rendered: bool,
+    /// Counts applied batches, to stamp the nodes each one writes.
+    batches: u64,
     accessibility: Option<Box<AccessibilityTracking>>,
     motion: motion::Motion,
     /// The cascade data of each shadow root's stylesheets, which oxreact-style
@@ -114,6 +116,8 @@ enum Slot<T> {
 #[derive(Debug)]
 struct Node {
     dom: DomNode,
+    /// The last batch that wrote this node or a descendant.
+    revision: u64,
     style: ElementDataWrapper,
     selector_id: Option<style::Atom>,
     selector_classes: Vec<style::Atom>,
@@ -279,6 +283,7 @@ impl Node {
     fn new(dom: DomNode) -> Box<Self> {
         Box::new(Self {
             dom,
+            revision: 0,
             style: Default::default(),
             inline_style: None,
             presentational_hints: None,
@@ -342,6 +347,7 @@ impl Document {
             selector_pending: BTreeSet::new(),
             restyled_elements: 0,
             batch_rendered: false,
+            batches: 0,
             accessibility: None,
             motion: Default::default(),
             shadow_styles: BTreeMap::new(),
@@ -381,6 +387,12 @@ impl Document {
 
     pub fn children(&self, id: NodeId) -> Option<&[NodeId]> {
         Some(&self.node(id)?.children)
+    }
+
+    /// A number that differs whenever the attributes, text or children of
+    /// this node or any descendant may have changed. It does not cover styles.
+    pub fn revision(&self, id: NodeId) -> Option<u64> {
+        Some(self.node(id)?.revision)
     }
 
     pub fn text(&self, id: NodeId) -> Option<&[u16]> {
