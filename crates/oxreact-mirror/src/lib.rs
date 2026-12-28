@@ -53,8 +53,6 @@ pub struct Document {
     restyled_elements: usize,
     /// Whether the last applied batch changed what the document renders.
     batch_rendered: bool,
-    /// Counts applied batches, to stamp the nodes each one writes.
-    batches: u64,
     accessibility: Option<Box<AccessibilityTracking>>,
     motion: motion::Motion,
     /// The cascade data of each shadow root's stylesheets, which oxreact-style
@@ -347,7 +345,6 @@ impl Document {
             selector_pending: BTreeSet::new(),
             restyled_elements: 0,
             batch_rendered: false,
-            batches: 0,
             accessibility: None,
             motion: Default::default(),
             shadow_styles: BTreeMap::new(),
@@ -390,7 +387,8 @@ impl Document {
     }
 
     /// A number that differs whenever the attributes, text or children of
-    /// this node or any descendant may have changed. It does not cover styles.
+    /// this node or any descendant may have changed. No two documents share
+    /// one. It does not cover styles.
     pub fn revision(&self, id: NodeId) -> Option<u64> {
         Some(self.node(id)?.revision)
     }

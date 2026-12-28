@@ -1290,6 +1290,47 @@ fn reuses_inline_svg_geometry_until_something_it_shows_changes() {
 }
 
 #[test]
+fn does_not_reuse_inline_svg_geometry_across_documents() {
+    use std::sync::Arc;
+
+    let namespace: Vec<u16> = "http://www.w3.org/2000/svg".encode_utf16().collect();
+    // The documents differ only in the path data: node IDs, batch counts,
+    // sizes and paints are the same.
+    let [(first, svg), (second, _)] = ["M0 0H10V10Z", "M5 5H10V10Z"].map(|d| {
+        let mut fixture = Fixture::new("body { margin: 0 }");
+        let ns = fixture
+            .journal
+            .intern(AtomKind::Namespace, &namespace)
+            .unwrap();
+        let svg = fixture.element_ns(BODY, "svg", &[("width", "20"), ("height", "20")], ns);
+        fixture.element_ns(svg, "path", &[("d", d)], ns);
+        (fixture.pack(), svg)
+    });
+    let media = screen(VIEWPORT.width, VIEWPORT.height, 1.0);
+    let [first, second] = [&first, &second].map(|pack| {
+        let url = Url::parse("https://app.test/index.html").unwrap();
+        let (mut doc, _, mut cascade) = Cascade::from_pack(pack, url, media.clone()).unwrap();
+        cascade.update(&mut doc, media.clone()).unwrap();
+        (doc, cascade)
+    });
+
+    let mut engine = LayoutEngine::default();
+    let mut geometry = |(doc, cascade): &(_, Cascade<'_>)| {
+        let tree = engine.layout(doc, cascade, VIEWPORT);
+        let FragmentContent::Svg(geometry) = &find(&tree, svg).content else {
+            panic!("expected SVG geometry");
+        };
+        Arc::clone(geometry)
+    };
+    let a = geometry(&first);
+    assert!(Arc::ptr_eq(&a, &geometry(&first)));
+    let b = geometry(&second);
+    assert_ne!(a.paths[0].commands, b.paths[0].commands);
+    assert!(Arc::ptr_eq(&b, &geometry(&second)));
+    assert_eq!(a, geometry(&first));
+}
+
+#[test]
 fn leaves_the_range_box_at_the_authored_track_height() {
     let mut fixture = Fixture::new(
         "body { margin: 0 }
