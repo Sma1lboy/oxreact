@@ -452,6 +452,7 @@ impl StaticRenderer {
             nodes: &frame.frame.property_trees.effects,
             masks: &data.masks,
             extents: &data.extents,
+            samples_backdrop: data.extents.iter().any(|extent| extent.backdrop.is_some()),
             size: frame.viewport.device,
             scale,
         };
@@ -1190,6 +1191,8 @@ struct Passes<'a> {
     nodes: &'a [EffectNode],
     masks: &'a [Masks],
     extents: &'a [Extent],
+    /// Whether any group has a visible backdrop filter.
+    samples_backdrop: bool,
     size: [u32; 2],
     scale: f32,
 }
@@ -1289,7 +1292,7 @@ impl Passes<'_> {
     /// backdrop filters of its children also read the pixels around them.
     fn sampled_area(&self, group: EffectId, area: PixelRect, batches: &[Batch]) -> PixelRect {
         let mut needed = area;
-        if self.extents.iter().all(|extent| extent.backdrop.is_none()) {
+        if !self.samples_backdrop {
             return needed;
         }
         // A later backdrop reads what the earlier ones wrote.
