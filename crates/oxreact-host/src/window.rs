@@ -2233,7 +2233,7 @@ fn run_render(
                 on_screen = false;
                 retry_start = None;
                 wake_after_latch = false;
-                clock.reset();
+                clock.occluded();
                 pending = None;
                 channel.discard_pending();
             }

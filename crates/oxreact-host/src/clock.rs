@@ -84,6 +84,15 @@ impl FrameClock {
         self.last_target = None;
     }
 
+    /// The window was covered, so the last frame no longer counts as shown.
+    /// The redraw that restores it can come before that frame's latch and
+    /// still needs a frame. A plain reset keeps the latch: a new refresh rate
+    /// leaves the frame on screen, and must not let a queue of redraws by.
+    pub fn occluded(&mut self) {
+        self.reset();
+        self.last_latch = None;
+    }
+
     pub fn tick(&mut self, vsync: Instant, viewport: Viewport) -> FrameTick {
         self.sequence += 1;
         let vsync = self.last_vsync.map_or(vsync, |last| last.max(vsync));
@@ -308,6 +317,25 @@ mod tests {
         }
         assert_eq!(late[0], refresh * 10);
         assert!(late[1..].iter().all(|late| *late <= refresh), "{late:?}");
+    }
+
+    #[test]
+    fn occlusion_keeps_the_restoring_redraw_but_a_new_refresh_rate_drops_stale_ones() {
+        let start = Instant::now();
+        let mut clock = FrameClock::new(true);
+        clock.tick(start, viewport(1));
+        // The window was covered and restored just before the frame latched,
+        // and the render thread reads both commands after it.
+        let restore = start + Duration::from_millis(1);
+        clock.latched(start + Duration::from_millis(2));
+        clock.refresh(Duration::from_millis(8));
+        assert!(clock.superseded(restore));
+        clock.occluded();
+        assert!(!clock.superseded(restore));
+        // The restored frame covers the redraws queued behind that one.
+        clock.tick(restore, viewport(1));
+        clock.latched(start + Duration::from_millis(4));
+        assert!(clock.superseded(start + Duration::from_millis(3)));
     }
 
     #[test]
